@@ -135,7 +135,9 @@ its cached prompt:
    that changes per message.
 2. **Tools:** the fixed tool set, in a fixed order.
 3. **History:** earlier user and assistant messages, *with* their tool calls and (trimmed)
-   tool results from `fork/brain/history.py`.
+   tool results from `fork/brain/history.py`. Since
+   [Prompt cache across turns](#prompt-cache-across-turns-2026-12-03) the last 4 to 7 turns
+   go back exactly as they were sent, context message included.
 4. **Context message, volatile (a user-role message right before the new question):**
    current date and time, the owner's timezone, up to 5 relevant memories and beliefs.
    Marked as context, not instructions, like upstream's untrusted-context messages
@@ -146,6 +148,8 @@ its cached prompt:
 
 Within a turn, each round only appends (assistant tool call, tool result), so every round
 reuses the cache of the one before. The loop never inserts system messages mid-turn.
+Between turns the prompt only appends too, except when the replay window moves on (every
+4 turns) and when the chat outgrows the context budget.
 
 ### Tool set
 
@@ -362,8 +366,9 @@ test that failed before the fix:
   switch; `search_beliefs` is offered only where `manage_memory` would be.
 - **Query guard can't be bypassed.** `web_search` calls are rewritten to `query` (and a
   valid `time_filter`); `get_weather` locations go through the guard too.
-- **Retention.** `brain.db` rows older than 30 days are deleted; only the last 4 exchanges
-  are replayed; a sweep runs on the first request after a start, then hourly, in a worker
+- **Retention.** `brain.db` rows older than 30 days are deleted; only the last 4 to 7
+  turns are replayed (since [Prompt cache across turns](#prompt-cache-across-turns-2026-12-03);
+  before that the last 4 exchanges); a sweep runs on the first request after a start, then hourly, in a worker
   thread, even with the brain off. The hub's Forget (`fork/beliefs/forget.py`) also drops
   every stored exchange and summary of that owner containing the fact's words or the
   line it was said on (`history.forget_texts`). Not covered: Athena's own transcript
@@ -591,7 +596,7 @@ files upstream reads as text (`fork/brain/attachments.py`; tests
 - **Outside content.** A file can carry injected instructions. The run is armed
   (`tools.distrust`: `external_untrusted_context_seen`, source `chat attachment`, and the
   turn's exchange is kept as tainted), and so is a later turn while that message is one
-  of the owner's last 4 (`REPLAY_EXCHANGES`, the window in which a replayed untrusted
+  of the owner's last 4 (`REPLAY_EXCHANGES`, the shortest window in which a replayed untrusted
   tool result re-arms; after a summary's cut it is not). An older file no longer arms
   every turn of the chat, which in Ask mode would ask before every private read. Upstream arms neither; the
   brain does because the file's text stays in its prompt on follow-ups, the same reason
@@ -695,6 +700,92 @@ note about the ZX-100's enable pin?" is answered from their marks.
   isn't the owner's (`fork/voice/policy.py`).
 - **Prompt.** One line: use it for what the owner marked or wrote on a datasheet or PDF
   in Write; quote the mark and put its `[open]` link next to it.
+
+### Prompt cache across turns (2026-12-03)
+
+The prompt layout above kept the start of the prompt the same across turns, but three
+things changed it further on, so llama-server read much of a chat again on every
+follow-up (`fork/brain/prompt.py`, `turn.py`, `history.py`; tests in
+`tests/fork/test_brain_turn.py`, `test_brain_history.py`, `test_brain_forget.py`):
+
+- **The last turn's context message disappeared.** It was sent once and never saved, so
+  the next prompt changed right there: the earlier question, its tool results and its
+  answer were read again. Now each turn keeps its opening (the context message and the
+  question exactly as sent, a voice turn's instructions included) in `brain.db` with its
+  tool exchange, and later turns send it again unchanged. The context message now says
+  it gives the date and time "when the message below was sent", and the system prompt
+  says the one before the newest message is the current one. A context message that
+  carried a selection (notes, an email, a document) is for one turn only and isn't kept:
+  that turn goes back as its plain question, as before.
+- **The replay window slid by one turn each turn.** Only the last 4 exchanges went back,
+  so from the 5th turn on the oldest one left the middle of the prompt every turn and
+  everything after it was read again. Now the window grows from 4 to 7 turns and then moves
+  on by 4 at once (`prompt.replay_count`), so the prompt changes early once every 4 turns.
+- **The summary of older turns took the chat's slot.** It was sent with the chat's
+  `session_id`; it now goes without one (`_stream_round(..., side=True)`).
+
+Also: the answer that goes back is the last round's text as the model wrote it (kept in
+`brain.db`); the saved answer still holds every round's text, which the exchange already
+has, so the prompt no longer carries the text of earlier rounds twice.
+
+**Unchanged rules.** Only replayed tool results re-arm the approval gate, as before: a
+turn kept only for its opening (an attachment's turn without tools) doesn't, and
+attachments keep their own window of the owner's last 4 messages
+(`attachments.in_history`). A tainted exchange re-arms while it is replayed (now 4 to 7
+turns instead of 4 exchanges). Forget (`history.forget_texts`) also searches the kept
+questions and answers. Retention is the same (30 days, rows of deleted chats and
+messages dropped). An opening is used only for the message it was sent for, so a
+message edited since goes back as edited.
+
+**Cost.** Up to 7 earlier context messages stay in the prompt (~150-400 tokens each,
+depending on the recalled notes), so a long chat's prompt is ~2-3k tokens larger.
+`_fit_context` still drops old tool results and then summarises when a prompt passes
+75 % of the context.
+
+**Measured** (sandbox, 2026-12-03; a scripted 12-turn chat of fictional Athena searches
+and transcripts, 21 requests, replayed in order on one llama-server slot with
+`max_tokens: 1`; prompt tokens the server read again, out of ~270k sent):
+
+| Model and template | Before | After | Follow-ups, tokens read again |
+|---|---|---|---|
+| Qwen3.5-0.8B (same architecture and template as the owner's 9B), llama.cpp defaults | 53.3k | 40.9k (-23 %) | before 550-8,200, after 420-3,300 |
+| the same, template keeping empty think blocks (below) | 53.6k | 29.6k (-45 %) | before 550-8,200, after ~415 (5,200 once, when the window moves) |
+| Qwen3 instruct template (rendered, no server) | 41.7k | 24.8k (-41 %) | before 420-6,400, after ~390 |
+
+On the 0.8B model on 4 CPUs the turns where the old window slid took 35-45 s of prompt
+processing before and 10-18 s after; with the template below every follow-up took 3-4 s.
+
+**No regression in answers** (`scripts/brain_eval.py --kinds followup knowledge web`,
+Qwen3.5-4B Q4_K_M on 4 CPUs as the chat model, Qwen3.5-0.8B as the background-task and
+utility model on its own server, Odysseus and the chat model restarted cold per run, same
+day; then a second pair with no utility model, where after-turn jobs share the chat
+model's one slot):
+
+| Run | Before | After |
+|---|---|---|
+| with a utility model: knowledge / web / follow-up | 5/5, 0/5, 4/5 (9/15) | 5/5, 0/5, 4/5 (9/15) |
+| median first text, follow-ups | 27.1 s | 22.5 s |
+| shared slot: knowledge / follow-up | 5/5, 4/5 | 5/5, 4/5 |
+
+The same questions fail in both: every web answer misses only its page link, and f1 is
+answered without a search (the small model's known ways). These follow-ups are two turns
+long, so they barely reach the change; the replay above measures long chats. With a shared
+slot first-text times swing by minutes when a follow-up waits behind a background job
+(one did, 331 s, in the "after" run), so only the scores of that pair are compared.
+
+**What is left: the chat template.** Qwen3.5's template writes an empty
+`<think>\n\n</think>\n\n` before each assistant message of the current turn (thinking
+is off, so that is what the model was given) and leaves it out of earlier turns once a newer
+question exists. So the previous turn's tool rounds and answer are read again on each
+follow-up, whatever the brain sends. Qwen3.5 is also a hybrid model (24 of the 9B's 32
+layers are linear attention), for which llama-server can't cut its cache back to any
+point, only to a checkpoint (`--checkpoint-min-step`, default 8,192 tokens apart), so a
+change in the middle of a prompt costs more there than on an attention-only model. A
+template that keeps the empty think block on every assistant message (`--chat-template-file`;
+a one-line change of the `else` branch for earlier assistant messages) removed the rest
+in the measurement above. It is a server setting, not part of this change, and it changes
+the prompt the model sees (empty think blocks in earlier turns), so it needs the eval on
+the server before the owner adopts it.
 
 ## Sandbox results (2026-10-31)
 

@@ -299,10 +299,14 @@ async def test_follow_ups_see_the_earlier_turns_tool_results(brain):
     await brain.run(sess, "Which conversation was that?")
     msgs = brain.llm.requests[-1]["messages"]
     roles = _roles(msgs)
-    assert roles == ["system", "user", "assistant", "tool", "assistant", "user", "user"]
-    assert "Conversation 12: Alice" in msgs[3]["content"]
-    assert msgs[2]["tool_calls"][0]["function"]["name"] == SEARCH
-    assert msgs[4]["content"] == "Alice approved it."
+    # the earlier turn as it was sent: its context message, question, tool call, result
+    # and answer; then this turn's context message and question
+    assert roles == ["system", "user", "user", "assistant", "tool", "assistant", "user", "user"]
+    assert msgs[1]["content"].startswith("[Context")
+    assert msgs[2]["content"] == "What did Alice say about the budget?"
+    assert "Conversation 12: Alice" in msgs[4]["content"]
+    assert msgs[3]["tool_calls"][0]["function"]["name"] == SEARCH
+    assert msgs[5]["content"] == "Alice approved it."
 
 
 async def test_tool_results_are_trimmed_in_the_prompt_but_whole_in_the_window(brain):
@@ -331,7 +335,7 @@ async def test_context_over_budget_drops_old_tool_results_first(brain):
     msgs = brain.llm.requests[-1]["messages"]
     tool_msgs = [m for m in msgs if m["role"] == "tool"]
     assert tool_msgs and tool_msgs[0]["content"] == brain_turn.DROPPED_RESULT
-    assert [m["content"] for m in msgs if m["role"] == "user"][0] == "first question"
+    assert [m["content"] for m in msgs if m["role"] == "user"][1] == "first question"
     assert len(brain.llm.requests) == 3  # no summary call was needed
 
 
@@ -754,16 +758,26 @@ async def test_get_weather_locations_go_through_the_query_guard(brain):
 
 
 async def test_replay_puts_back_only_the_last_few_exchanges(brain):
+    """The window grows to REPLAY_EXCHANGES + REPLAY_STEP - 1 turns, then moves on by
+    REPLAY_STEP turns at once; older turns go back as plain question and answer."""
     sess = brain.session()
-    n = brain_prompt.REPLAY_EXCHANGES + 2
-    for i in range(n):
+    n = brain_prompt.REPLAY_EXCHANGES + brain_prompt.REPLAY_STEP
+    seen = []
+    for i in range(n + 1):
         brain.results[SEARCH] = {"output": f"found {i}", "exit_code": 0}
         brain.llm.rounds([calls((SEARCH, {"query": f"q{i}"}))], [text(f"Answer {i}.")])
         await brain.run(sess, f"question {i}")
-    brain.llm.rounds([text("Last.")])
-    await brain.run(sess, "last question")
-    tool_msgs = [m["content"] for m in brain.llm.requests[-1]["messages"] if m["role"] == "tool"]
-    assert tool_msgs == [f"found {i}" for i in range(2, n)]
+        first = brain.llm.requests[-2]["messages"]  # this turn's first request
+        seen.append([m["content"] for m in first if m["role"] == "tool"])
+    full = n - 1  # turns kept before the window moves
+    assert seen[full] == [f"found {i}" for i in range(full)]
+    moved = list(range(n - brain_prompt.REPLAY_EXCHANGES, n))
+    assert seen[n] == [f"found {i}" for i in moved]
+    first = brain.llm.requests[-2]["messages"]
+    users = [m["content"] for m in first if m["role"] == "user"]
+    # a turn outside the window: its question alone, without its context message
+    assert users[0] == "question 0"
+    assert sum(u.startswith("[Context") for u in users) == len(moved) + 1
 
 
 async def test_a_timed_out_turn_leaves_no_tool_call_without_a_result(brain):
@@ -920,3 +934,105 @@ async def test_metrics_without_usage_say_estimated_and_have_no_speed(brain):
     data = of(events, "metrics")[-1]["data"]
     assert data["usage_source"] == "estimated"
     assert "tokens_per_second" not in data
+
+
+# ------------------------------------------------------- the prompt cache across turns
+def _sent(messages):
+    """The messages as the server gets them (``stream_llm`` drops ``metadata``)."""
+    return [{k: v for k, v in m.items() if k != "metadata"} for m in messages]
+
+
+def test_replay_count_grows_then_moves_on_in_steps():
+    first, step = brain_prompt.REPLAY_EXCHANGES, brain_prompt.REPLAY_STEP
+    counts = [brain_prompt.replay_count(n) for n in range(first + 3 * step)]
+    assert counts[:first + step] == list(range(first + step))
+    for n in range(first + step, first + 3 * step):
+        assert first <= counts[n] < first + step
+        assert counts[n] == (first if (n - first) % step == 0 else counts[n - 1] + 1)
+
+
+async def test_each_request_continues_the_last_one_as_the_model_saw_it(brain):
+    """Every request starts with the one before it (and, between turns, the answer the
+    model wrote), so llama-server reads only what is new: the earlier turn's context
+    message, its question as sent and its last round's text come back unchanged."""
+    sess = brain.session()
+    brain.mp.setitem(brain.results, SEARCH, {"output": "Conversation 12: budget", "exit_code": 0})
+    brain.llm.rounds([text("Let me look."), calls((SEARCH, {"query": "budget"}))],
+                     [text("Alice approved it.")])
+    await brain.run(sess, "What did Alice say about the budget?")
+    brain.llm.rounds([text("On Tuesday.")])
+    await brain.run(sess, "When?")
+    brain.llm.rounds([calls((SEARCH, {"query": "shed"}))], [text("Bob wants a shed.")])
+    await brain.run(sess, "And Bob?")
+    answers = ["Alice approved it.", "On Tuesday."]
+    reqs = brain.llm.requests  # turn 1: 0, 1; turn 2: 2; turn 3: 3, 4
+    assert _sent(reqs[1]["messages"])[:len(reqs[0]["messages"])] == _sent(reqs[0]["messages"])
+    for prev, nxt, answer in ((1, 2, answers[0]), (2, 3, answers[1])):
+        before = _sent(reqs[prev]["messages"]) + [{"role": "assistant", "content": answer}]
+        assert _sent(reqs[nxt]["messages"])[:len(before)] == before
+    # the saved answer still holds every round's text; the prompt has it once
+    assert sess.history[1].content == "Let me look.\n\nAlice approved it."
+    replayed = [m.get("content") for m in reqs[2]["messages"] if m["role"] == "assistant"]
+    assert replayed == ["Let me look.", "Alice approved it."]
+
+
+async def test_the_prompt_changes_early_only_when_the_window_moves(brain):
+    sess = brain.session()
+    turns = brain_prompt.REPLAY_EXCHANGES + 2 * brain_prompt.REPLAY_STEP + 1
+    breaks = []
+    for i in range(turns):
+        brain.llm.rounds([text(f"Answer {i}.")])
+        await brain.run(sess, f"question {i}")
+        if i:
+            before = _sent(brain.llm.requests[-2]["messages"]) + [
+                {"role": "assistant", "content": f"Answer {i - 1}."}]
+            if _sent(brain.llm.requests[-1]["messages"])[:len(before)] != before:
+                breaks.append(i)
+    first, step = brain_prompt.REPLAY_EXCHANGES, brain_prompt.REPLAY_STEP
+    assert breaks == [first + step, first + 2 * step]
+
+
+async def test_a_selection_is_sent_once_and_not_kept_for_later_turns(brain):
+    sess = brain.session()
+    brain.llm.rounds([text("Pack the tent.")])
+    await brain.run(sess, "summarise this", selected_notes="## Trip\n- Pack the tent")
+    brain.llm.rounds([text("Sure.")])
+    await brain.run(sess, "thanks")
+    later = brain.llm.requests[-1]["messages"]
+    assert not any("Pack the tent" in str(m.get("content")) for m in later[:-2]
+                   if m["role"] == "user")
+    assert [m["content"] for m in later if m["role"] == "user"][0] == "summarise this"
+    kept = brain_history.exchanges(sess.id)
+    assert sess.history[1].metadata["_db_id"] not in kept  # no tools, no opening
+    assert sess.history[3].metadata["_db_id"] in kept  # "thanks" had no selection
+
+
+async def test_the_summary_request_does_not_take_the_chats_slot(brain):
+    sess = brain.session()
+    long = "talk " * 1500
+    for i in range(3):
+        brain.llm.rounds([text(f"Answer {i}: {long}")])
+        await brain.run(sess, f"question {i} {long}")
+    brain.window = 4000
+    brain.llm.rounds([text("A short summary.")], [text("Fourth answer.")])
+    await brain.run(sess, "question 3")
+    summary_req, answer_req = brain.llm.requests[-2:]
+    assert summary_req["session_id"] is None
+    assert answer_req["session_id"] == sess.id
+
+
+def test_an_opening_is_used_only_for_the_message_it_was_sent_for():
+    from core.models import ChatMessage
+
+    rows = [ChatMessage("user", "edited question", metadata={"_db_id": "m1"}),
+            ChatMessage("assistant", "saved answer", metadata={"_db_id": "m2"})]
+    opening = [{"role": "user", "content": "[Context — ...]"},
+               {"role": "user", "content": "original question"}]
+    out = brain_prompt.history_messages(
+        rows, {"m2": {"messages": [], "opening": opening, "answer": "as written"}})
+    assert out == [{"role": "user", "content": "edited question"},
+                   {"role": "assistant", "content": "as written"}]
+    rows[0].content = "original question"
+    out = brain_prompt.history_messages(
+        rows, {"m2": {"messages": [], "opening": opening, "answer": ""}})
+    assert out == [*opening, {"role": "assistant", "content": "saved answer"}]

@@ -140,3 +140,26 @@ async def test_the_hook_sweeps_in_a_worker_thread_even_with_the_brain_off(data_d
         await asyncio.sleep(0.01)
     assert threads and threads[0] != threading.get_ident()
     assert history.stored_chats() == set()
+
+
+def test_a_turn_without_tools_keeps_its_opening_and_answer(data_dir):
+    opening = [{"role": "user", "content": "[Context — Tuesday]"},
+               {"role": "user", "content": "Who was there?"}]
+    history.save_turn("chat-1", "m2", [], opening=opening, answer="Bob was.")
+    row = history.exchanges("chat-1")["m2"]
+    assert row["messages"] == [] and row["opening"] == opening and row["answer"] == "Bob was."
+    history.save_turn("chat-1", "m4", [])  # nothing to keep
+    assert set(history.exchanges("chat-1")) == {"m2"}
+
+
+def test_a_brain_db_without_the_opening_columns_gets_them(data_dir):
+    db = sqlite3.connect(str(data_dir / "brain.db"))
+    db.execute("CREATE TABLE turns (session_id TEXT NOT NULL, message_id TEXT NOT NULL,"
+               " owner TEXT NOT NULL DEFAULT '', messages TEXT NOT NULL,"
+               " created_at REAL NOT NULL, PRIMARY KEY (session_id, message_id))")
+    db.execute("INSERT INTO turns VALUES ('chat-1', 'm2', '', '[{\"role\": \"tool\"}]',"
+               " strftime('%s','now'))")
+    db.commit()
+    db.close()
+    row = history.exchanges("chat-1")["m2"]
+    assert row["opening"] == [] and row["answer"] == "" and row["messages"] == [{"role": "tool"}]

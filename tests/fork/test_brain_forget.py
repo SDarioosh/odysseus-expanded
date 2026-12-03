@@ -40,3 +40,15 @@ def test_forget_leaves_other_owners_and_short_texts_alone(data_dir):
 def test_forget_without_a_brain_db_creates_nothing(data_dir):
     assert history.forget_texts("alice", [FACT]) == 0
     assert not (data_dir / history.DB_NAME).exists()
+
+
+def test_forget_reaches_a_kept_question_and_answer(data_dir):
+    opening = [{"role": "user", "content": "[Context — Tuesday]"},
+               {"role": "user", "content": f"Is it true that {FACT}?"}]
+    history.save_turn("chat-e", "m1", [], owner="alice", opening=opening, answer="Yes.")
+    history.save_turn("chat-e", "m3", [], owner="alice", answer=f"Yes: {FACT}.",
+                      opening=[{"role": "user", "content": "Any allergies?"}])
+    history.save_turn("chat-e", "m5", [], owner="alice",
+                      opening=[{"role": "user", "content": "Lunch?"}], answer="At noon.")
+    assert history.forget_texts("alice", [FACT]) == 2
+    assert set(history.exchanges("chat-e")) == {"m5"}

@@ -328,6 +328,10 @@ class _Turn:
     turn_start: int = 0  # index of the context message: what is before it is history
     history_ids: list[str] = field(default_factory=list)
     exchange: list[dict] = field(default_factory=list)
+    # the context message and question as sent, kept with the exchange so later turns
+    # put them back unchanged (history.py); empty when the context held a selection
+    opening: list[dict] = field(default_factory=list)
+    final_text: str = ""  # the last round's text as shown, kept with the exchange
     queue: list[dict] = field(default_factory=list)  # calls of the round still to run
     round: int = 0
     rounds_run: int = 0
@@ -548,17 +552,22 @@ def _start_turn(request: Any, *, sess: Any, session_id: str, message: str, owner
               "attached": attached})
 
 
-def _replay(rows: list, stored: dict[str, dict]) -> tuple[dict[str, list[dict]], bool, list[str]]:
-    """The exchanges put back into the prompt: those of the last
-    :data:`~fork.brain.prompt.REPLAY_EXCHANGES` answers that have one, marked untrusted
-    where they were. Returns them, whether any is untrusted, and their search hits."""
+def _replay(rows: list, stored: dict[str, dict]) -> tuple[dict[str, dict], bool, list[str]]:
+    """The turns put back into the prompt as they were sent: the last
+    :func:`~fork.brain.prompt.replay_count` of those ``history.py`` kept, their results
+    marked untrusted where they were. Returns them (for ``prompt.history_messages``),
+    whether any is untrusted, and their search hits."""
     order = [brain_prompt.message_id(m) for m in rows if brain_prompt.message_id(m) in stored]
-    keep = order[-brain_prompt.REPLAY_EXCHANGES:] if brain_prompt.REPLAY_EXCHANGES else []
+    keep = order[len(order) - brain_prompt.replay_count(len(order)):]
     out, tainted, hits = {}, False, []
     for mid in keep:
         row = stored[mid]
-        out[mid] = brain_prompt.replayed(row["messages"], tainted=row["tainted"])
-        tainted = tainted or row["tainted"]
+        out[mid] = {"messages": brain_prompt.replayed(row["messages"], tainted=row["tainted"]),
+                    "opening": row.get("opening") or [], "answer": row.get("answer") or ""}
+        # only replayed tool results re-arm (as before a turn kept its opening): an
+        # attachment's turn has its own window (attachments.in_history), and a turn
+        # with a selection keeps no opening
+        tainted = tainted or (row["tainted"] and bool(row["messages"]))
         hits.extend(row["search_hits"])
     return out, tainted, hits
 
@@ -627,6 +636,10 @@ async def _prepare(turn: _Turn) -> None:
         schemas = ()
     turn.tools, turn.run, turn.messages = tuple(schemas), run, messages
     turn.turn_start, turn.history_ids = len(messages) - 2, keep_ids
+    # kept so later turns send them again unchanged; a context message with a selection
+    # (notes, an email, a document: untrusted metadata) is for this turn only
+    context = messages[-2]
+    turn.opening = [] if context.get("metadata") else [dict(context), dict(messages[-1])]
 
 
 # --------------------------------------------------------------------- the model
@@ -720,12 +733,16 @@ def is_local(url: str) -> bool:
         return False
 
 
-async def _stream_round(turn: _Turn, messages: list[dict], tools: tuple[dict, ...]):
+async def _stream_round(turn: _Turn, messages: list[dict], tools: tuple[dict, ...], *,
+                        side: bool = False):
     """One model round: yields ``("text", str)``, ``("calls", list)``, ``("usage", dict)``
-    and ``("error", sse chunk)``."""
+    and ``("error", sse chunk)``. ``side``: a request that isn't part of the chat's
+    prompt (the summary of older turns): sent without the chat's ``session_id``, so it
+    doesn't take the server slot that holds the chat's cached prompt."""
     from src import llm_core
 
-    kwargs: dict[str, Any] = {"headers": turn.headers, "session_id": turn.session_id,
+    kwargs: dict[str, Any] = {"headers": turn.headers,
+                              "session_id": None if side else turn.session_id,
                               "thinking_mode": "off", "workload": "foreground"}
     if turn.temperature is not None:
         kwargs["temperature"] = turn.temperature
@@ -910,8 +927,9 @@ def drop_old_tool_results(messages: list[dict], budget: int, tools=(), *,
 
 
 async def _complete(turn: _Turn, messages: list[dict]) -> str:
+    """A side request's whole text (the summary of older turns): not in the chat's slot."""
     parts = []
-    async with contextlib.aclosing(_stream_round(turn, messages, ())) as rounds:
+    async with contextlib.aclosing(_stream_round(turn, messages, (), side=True)) as rounds:
         async for kind, value in rounds:
             if kind == "text":
                 parts.append(value)
@@ -1120,16 +1138,18 @@ def _save_answer(turn: _Turn, text: str, *, post_tasks: bool = True,
 
 
 def _exchange_row(turn: _Turn, message_id: str | None) -> tuple | None:
-    if not message_id or not turn.exchange:
+    if not message_id or not (turn.exchange or turn.opening):
         return None
     run = turn.run
     return (turn.session_id, str(message_id), list(turn.exchange),
             {"owner": turn.owner, "tainted": bool(getattr(run, "tainted", False)),
-             "search_hits": sorted(getattr(run, "search_hits", ()) or ())})
+             "search_hits": sorted(getattr(run, "search_hits", ()) or ()),
+             "opening": list(turn.opening), "answer": turn.final_text})
 
 
 async def _keep_exchange(turn: _Turn, message_id: str | None) -> None:
-    """Keep the turn's tool exchange under its answer in ``history.py`` (worker thread)."""
+    """Keep the turn (opening, tool exchange, last round's text) under its answer in
+    ``history.py`` (worker thread)."""
     row = _exchange_row(turn, message_id)
     if row is None:
         return
@@ -1461,6 +1481,7 @@ async def _finish(turn: _Turn, text: str):
             answer += note
             if turn.round_texts:
                 turn.round_texts[-1] = turn.round_texts[-1] + note
+        turn.final_text = (text or "").strip() + note
     yield _sse({"type": "metrics", "data": _metrics(turn)})
     saved = _save_answer(turn, answer)
     await _keep_exchange(turn, saved)
