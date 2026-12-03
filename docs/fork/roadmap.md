@@ -100,8 +100,8 @@ branches) are kept in [status-history.md](status-history.md).
    to the phone through the ntfy reminder channel.
 5. **Conversations view** (status item 10). `/modules/sound` lists conversations, live
    action items (done/dismiss) and "who is this?" cards for unnamed speakers; item 13
-   adds the transcript reader, speaker fixes and Ask in chat. Next: the daily digest on
-   the page, and follow the user's theme (the page uses the default dark tokens only).
+   adds the transcript reader, speaker fixes and Ask in chat; the page follows the
+   user's theme (`forkPageTheme.js`). Next: the daily digest on the page.
 6. **Phone access.** Use Odysseus from the Android phone over Tailscale (Odysseus has a
    PWA). Lock services to Tailscale per the owner's security decision.
 7. **Shared search.** One `context` search tool that queries every module with the
