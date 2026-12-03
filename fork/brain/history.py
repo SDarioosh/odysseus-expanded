@@ -1,10 +1,21 @@
 """Fork: the brain's tool calls and trimmed results per chat message (``data/brain.db``).
 
 Upstream's session format is not changed. For each assistant message the brain saves
-(by its database id), the turn's tool exchange is kept here, in the order it happened:
-the assistant tool-call messages and the trimmed tool results, as OpenAI chat messages.
-The next turn's prompt (``fork/brain/prompt.py``) puts them back before that answer, so a
-follow-up ("and the second result?") sees what the earlier turn found.
+(by its database id), the turn is kept here as the model saw and wrote it, so the next
+turns' prompts (``fork/brain/prompt.py``) can put it back unchanged:
+
+- ``opening``: the context message and the question exactly as they were sent (the
+  question can differ from the saved message: a voice turn's instructions go before it).
+  Left empty when the context message carried notes, an email or a document the owner
+  had selected: those are for one turn only;
+- ``messages``: the tool exchange, in the order it happened: the assistant tool-call
+  messages and the trimmed tool results, as OpenAI chat messages, so a follow-up ("and
+  the second result?") sees what the earlier turn found;
+- ``answer``: the text of the turn's last round, as the model wrote it (the saved answer
+  also holds the text of earlier rounds, which the exchange already has).
+
+Putting a turn back exactly as it was sent keeps every new prompt a continuation of the
+last one, so llama-server reuses its cached prompt instead of reading it again.
 
 Also kept: one summary per chat of its older turns (``summaries``), written once when a
 chat outgrows its context budget (``fork/brain/turn.py``).
@@ -60,6 +71,8 @@ CREATE TABLE IF NOT EXISTS turns (
     created_at REAL NOT NULL,
     tainted INTEGER NOT NULL DEFAULT 0,
     search_hits TEXT NOT NULL DEFAULT '[]',
+    opening TEXT NOT NULL DEFAULT '[]',
+    answer TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (session_id, message_id)
 );
 CREATE TABLE IF NOT EXISTS summaries (
@@ -72,7 +85,9 @@ CREATE TABLE IF NOT EXISTS summaries (
 
 # columns added after the first version: a brain.db written by it gets them on open
 _ADDED_COLUMNS = (("tainted", "INTEGER NOT NULL DEFAULT 0"),
-                  ("search_hits", "TEXT NOT NULL DEFAULT '[]'"))
+                  ("search_hits", "TEXT NOT NULL DEFAULT '[]'"),
+                  ("opening", "TEXT NOT NULL DEFAULT '[]'"),
+                  ("answer", "TEXT NOT NULL DEFAULT ''"))
 
 _WRITE = threading.RLock()  # re-entrant: _connect may add columns under it
 _last_sweep: float | None = None  # None: not swept since this process started
@@ -115,18 +130,21 @@ def _connect(write: bool = False) -> Iterator[sqlite3.Connection]:
 
 def save_turn(session_id: str, message_id: str, messages: list[dict], *,
               owner: str | None = None, tainted: bool = False,
-              search_hits: Iterable[str] = ()) -> None:
-    """Keep a turn's tool exchange (``messages``) under its saved answer's id, with
-    whether a result in it was untrusted and the web-search hits it returned."""
-    if not session_id or not message_id or not messages:
+              search_hits: Iterable[str] = (), opening: list[dict] | None = None,
+              answer: str = "") -> None:
+    """Keep a turn under its saved answer's id: its tool exchange (``messages``), with
+    whether a result in it was untrusted and the web-search hits it returned, and the
+    ``opening`` (context message and question as sent) and last round's ``answer``."""
+    if not session_id or not message_id or not (messages or opening):
         return
     with _WRITE, _connect(write=True) as db:
         db.execute(
             "INSERT OR REPLACE INTO turns (session_id, message_id, owner, messages, created_at,"
-            " tainted, search_hits) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            " tainted, search_hits, opening, answer) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (str(session_id), str(message_id), str(owner or ""),
-             json.dumps(messages, ensure_ascii=False), time.time(), 1 if tainted else 0,
-             json.dumps(sorted({str(u) for u in search_hits or ()}))))
+             json.dumps(messages or [], ensure_ascii=False), time.time(), 1 if tainted else 0,
+             json.dumps(sorted({str(u) for u in search_hits or ()})),
+             json.dumps(opening or [], ensure_ascii=False), str(answer or "")))
 
 
 def _cutoff(now: float | None = None) -> float:
@@ -134,22 +152,25 @@ def _cutoff(now: float | None = None) -> float:
 
 
 def exchanges(session_id: str, keep_ids: Iterable[str] | None = None) -> dict[str, dict]:
-    """``{message id: {"messages", "tainted", "search_hits"}}`` of a chat, rows older
-    than :data:`MAX_AGE_SECONDS` left out. With ``keep_ids`` (the chat's current message
-    ids), rows of messages no longer in the chat are dropped."""
+    """``{message id: {"messages", "tainted", "search_hits", "opening", "answer"}}`` of
+    a chat, rows older than :data:`MAX_AGE_SECONDS` left out. With ``keep_ids`` (the
+    chat's current message ids), rows of messages no longer in the chat are dropped."""
     with _connect() as db:
-        rows = db.execute("SELECT message_id, messages, tainted, search_hits FROM turns"
-                          " WHERE session_id = ? AND created_at >= ?",
+        rows = db.execute("SELECT message_id, messages, tainted, search_hits, opening, answer"
+                          " FROM turns WHERE session_id = ? AND created_at >= ?",
                           (str(session_id), _cutoff())).fetchall()
     out: dict[str, dict] = {}
     for row in rows:
         try:
             messages = json.loads(row["messages"])
             hits = json.loads(row["search_hits"] or "[]")
+            opening = json.loads(row["opening"] or "[]")
         except ValueError:
             continue
         out[row["message_id"]] = {"messages": messages, "tainted": bool(row["tainted"]),
-                                  "search_hits": [str(u) for u in hits or ()]}
+                                  "search_hits": [str(u) for u in hits or ()],
+                                  "opening": opening if isinstance(opening, list) else [],
+                                  "answer": str(row["answer"] or "")}
     if keep_ids is not None:
         keep = {str(i) for i in keep_ids}
         gone = [m for m in out if m not in keep]
@@ -227,10 +248,13 @@ def forget_texts(owner: str | None, texts: Iterable[str]) -> int:
         return 0
     owner = owner or ""
     with _WRITE, _connect(write=True) as db:
-        rows = db.execute("SELECT session_id, message_id, messages FROM turns WHERE owner = ?",
-                          (owner,)).fetchall()
+        rows = db.execute("SELECT session_id, message_id, messages, opening, answer FROM turns"
+                          " WHERE owner = ?", (owner,)).fetchall()
         hit = [(r["session_id"], r["message_id"]) for r in rows
-               if any(w in _plain(_exchange_text(r["messages"])) for w in wanted)]
+               if any(w in _plain("\n".join((_exchange_text(r["messages"]),
+                                              _exchange_text(r["opening"]),
+                                              str(r["answer"] or ""))))
+                      for w in wanted)]
         for session_id, message_id in hit:
             db.execute("DELETE FROM turns WHERE session_id = ? AND message_id = ?",
                        (session_id, message_id))
