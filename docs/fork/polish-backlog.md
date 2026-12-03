@@ -112,12 +112,12 @@ bump ([modules.md](modules.md#versioning)).
 
 ### Stale names and docs
 
-- [ ] README hub link: it points at branch `barvis` and the moved `odysseus-sound.md`; the
+- [x] README hub link: it points at branch `barvis` and the moved `odysseus-sound.md`; the
   doc is now `athena.md`.
-- [ ] AGENTS.md "Where work belongs" still names the hub repo `SDarioosh/Barvis`.
-- [ ] PROGRESS.md: two rows numbered 11d, two items numbered 0 in Next, and an old
+- [x] AGENTS.md "Where work belongs" still names the hub repo `SDarioosh/Barvis`.
+- [x] PROGRESS.md: two rows numbered 11d, two items numbered 0 in Next, and an old
   `barvis-sound#31` reference.
-- [ ] `server/README.md` mixes `CONVO_*`, `ATHENA_*` and `BARVIS_SOUND_*` names; say once
+- [x] `server/README.md` mixes `CONVO_*`, `ATHENA_*` and `BARVIS_SOUND_*` names; say once
   which to write.
 - [ ] A "first recording to first question" path at the top of `server/README.md` (813
   lines of reference today).
@@ -174,21 +174,24 @@ bump ([modules.md](modules.md#versioning)).
 
 ### Docs
 
-- [ ] Roadmap: remove the note that the Athena page uses default dark tokens only. Pages
+- [x] Roadmap: remove the note that the Athena page uses default dark tokens only. Pages
   follow the owner's theme now (`forkPageTheme.js`).
 
 ## Odysseus Echo
 
 ### Upstream branding the user still sees
 
-- [ ] Notification channel and text: "View Assist", "View Assist Running…", "View Assist
+- [x] Notification channel and text: "View Assist", "View Assist Running…", "View Assist
   Companion App" (`strings.xml`), and "VACA Foreground Service Channel"
   (`VACAApplication.kt`).
-- [ ] First-run dialog "Welcome to VACA" (`MainActivity.kt`).
-- [ ] Update dialog "A new version of View Assist Companion is available…"
+- [x] First-run dialog "Welcome to VACA" (`MainActivity.kt`).
+- [x] Update dialog "A new version of View Assist Companion is available…"
   (`VAViewModel.kt`).
 - [ ] Default device name "VACA <id>" and the Bluetooth proxy name "VACA … BT Proxy".
-- [ ] The UUID warning that names "VACA and View Assist" (`UUIDEditDialog.kt`).
+  Owner's call: Home Assistant sees these names (Wyoming satellite, Bluetooth proxy), so
+  changing them renames or re-adds the devices there. Left as they are for now
+  ([look.md](https://github.com/SDarioosh/odysseus-echo/blob/odysseus/docs/odysseus/look.md)).
+- [x] The UUID warning that names "VACA and View Assist" (`UUIDEditDialog.kt`).
 
 ### Setup
 
